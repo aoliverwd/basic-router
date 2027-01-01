@@ -147,7 +147,7 @@ $router->register("get", "/test", fn() => echoMessage("get test"));
 $router->register("put", "/test", fn() => echoMessage("put test"));
 $router->register("post", "/test", fn() => echoMessage("post test"));
 $router->register("delete", "/test", fn() => echoMessage("delete test"));
-$router->register("get", "/querystring", fn() => echoMessage($_GET["foo"] ?? ""));
+$router->register("get", "/querystring", fn(Router $router) => echoMessage((string) $router->getParameter("foo")));
 $router->register("get", "/test/[0-9]+/foo", fn() => echoMessage("regex"));
 
 $router->get("/crud-test", fn() => echoMessage("crud get test"));
