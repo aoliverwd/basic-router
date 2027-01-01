@@ -10,13 +10,25 @@ use AOWD\Attributes\DELETE;
 use AOWD\Attributes\POST;
 use AOWD\Attributes\GET;
 use AOWD\Attributes\PUT;
+use InvalidArgumentException;
+use LogicException;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionAttribute;
 
 final class Router
 {
-    /** @var array<mixed> */
+    private const string URL_ATTRIBUTE = '/\{([a-zA-Z-_]+)\}/';
+
+    /**
+     * Registered routes, keyed by lowercase HTTP method and then by route
+     * @var array<string, array<string, array{
+     *     handler: callable|array<mixed>,
+     *     middleware: array<class-string<MiddlewareInterface>>,
+     *     pattern: string,
+     *     attributes: array<string, string>
+     * }>>
+     */
     private array $methods;
 
     /** @var mixed */
@@ -25,26 +37,23 @@ final class Router
     /** @var array<mixed> $path */
     public array|false $path;
 
-    /** @var array<string, array<string, string|int>> $url_attributes */
-    private array $url_attributes = [];
-
     /** @var array<string, string|int> $url_attribute_data */
-    private array $url_attribute_data;
+    private array $url_attribute_data = [];
 
     /**
      * Class constructor
      */
     public function __construct()
     {
-        $this->methods = array_map(fn () => [], ["get", "put", "post", "delete"]);
+        $this->methods = array_fill_keys(["get", "put", "post", "delete"], []);
         $this->error_page = null;
         $this->path = !empty($_SERVER["REQUEST_URI"])
-            ? parse_url($_SERVER["REQUEST_URI"])
+            ? $this->parseRequestUri($_SERVER["REQUEST_URI"])
             : false;
 
         // Sanitize path
         if (isset($this->path["path"])) {
-            $this->path["path"] = $this->formatRoute(htmlentities($this->path["path"], ENT_QUOTES, 'UTF-8'));
+            $this->path["path"] = $this->appendSlash(htmlentities($this->path["path"], ENT_QUOTES, 'UTF-8'));
         }
 
         // Sanitize query parameters
@@ -57,11 +66,36 @@ final class Router
     }
 
     /**
-     * Register a controller and its route attributes
-     * @param  object $controllers
+     * Split a request URI into its path and query
+     * @return array<mixed>|false
      */
-    public function registerRouteController(...$controllers): void
+    private function parseRequestUri(string $uri): array|false
     {
+        // Absolute-form request target I.E http://example.com/path
+        if ($uri[0] !== "/") {
+            return parse_url($uri);
+        }
+
+        // parse_url would read the first segment of "//foo/bar" as a host name
+        $parts = explode("?", explode("#", $uri, 2)[0], 2);
+        $path = ["path" => $parts[0]];
+
+        if (isset($parts[1])) {
+            $path["query"] = $parts[1];
+        }
+
+        return $path;
+    }
+
+    /**
+     * Register a controller and its route attributes. Only public methods are registered.
+     * @param  object $controllers
+     * @return bool false if any of the routes already existed and were not registered
+     */
+    public function registerRouteController(...$controllers): bool
+    {
+        $registered = true;
+
         foreach ($controllers as $controller) {
             if (class_exists($controller::class)) {
                 $refClass = new ReflectionClass($controller);
@@ -70,11 +104,11 @@ final class Router
                     ? $controller->prepend_path
                     : "";
 
-                foreach ($refClass->getMethods() as $method) {
+                foreach ($refClass->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
                     foreach ($this->reflectionClassAttributes($method) as $attr) {
                         if ($attr instanceof ReflectionAttribute) {
                             $routeAttr = $attr->newInstance();
-                            $path = $this->formatRoute($prepend_path . ($routeAttr->path ?? ""));
+                            $path = $prepend_path . ($routeAttr->path ?? "");
                             $httpMethod = strtoupper($routeAttr->method ?? "");
                             $method_name = $method->getName();
 
@@ -86,13 +120,15 @@ final class Router
 
                             if (!empty($method_name)) {
                                 // Now register the route and attach middleware metadata
-                                $this->register($httpMethod, $path, [$controller, $method->getName()], $middlewareList);
+                                $registered = $this->register($httpMethod, $path, [$controller, $method_name], $middlewareList) && $registered;
                             }
                         }
                     }
                 }
             }
         }
+
+        return $registered;
     }
 
     /**
@@ -110,14 +146,7 @@ final class Router
             DELETE::class,
         ];
 
-        foreach ($attribute_classes as $class) {
-            $methods = $method->getAttributes($class);
-            if ($methods) {
-                return $methods;
-            }
-        }
-
-        return [];
+        return array_merge(...array_map(fn ($class) => $method->getAttributes($class), $attribute_classes));
     }
 
     /**
@@ -125,16 +154,18 @@ final class Router
      * @param  string $method http method
      * @param  callable|array<mixed> $callback
      * @param  array<mixed> $middleware
+     * @throws InvalidArgumentException if a middleware class is missing or does not implement the middleware interface
      */
     public function register(string $method, string $route, callable|array $callback, array $middleware = []): bool
     {
         $method = strtolower($method);
-        $route = $this->formatRoute($route);
+        $middleware = $this->validateMiddleware($middleware, $route);
 
         if (!$this->checkRoute($method, $route)) {
-            $this->methods[$method][$route] = [
+            $this->methods[$method][$this->formatRoute($route)] = [
                 'handler' => $callback,
-                'middleware' => $middleware
+                'middleware' => $middleware,
+                ...$this->compileRoute($route)
             ];
             return true;
         }
@@ -143,13 +174,28 @@ final class Router
     }
 
     /**
-     * Register get request helper method
-     * @param  callable|array<mixed> $callback
+     * Ensure middleware can be executed, so that a route is never served without it
      * @param  array<mixed> $middleware
+     * @return array<class-string<MiddlewareInterface>>
      */
-    public function get(string $route, callable|array $callback, array $middleware = []): void
+    private function validateMiddleware(array $middleware, string $route): array
     {
-        $this->register('get', $route, $callback, $middleware);
+        $valid = [];
+
+        foreach ($middleware as $class) {
+            if (!is_string($class) || !is_subclass_of($class, MiddlewareInterface::class)) {
+                throw new InvalidArgumentException(sprintf(
+                    'Middleware "%s" on route "%s" must be an existing class that implements %s',
+                    is_string($class) ? $class : get_debug_type($class),
+                    $route,
+                    MiddlewareInterface::class
+                ));
+            }
+
+            $valid[] = $class;
+        }
+
+        return $valid;
     }
 
     /**
@@ -157,9 +203,9 @@ final class Router
      * @param  callable|array<mixed> $callback
      * @param  array<mixed> $middleware
      */
-    public function put(string $route, callable|array $callback, array $middleware = []): void
+    public function get(string $route, callable|array $callback, array $middleware = []): bool
     {
-        $this->register('put', $route, $callback, $middleware);
+        return $this->register('get', $route, $callback, $middleware);
     }
 
     /**
@@ -167,9 +213,9 @@ final class Router
      * @param  callable|array<mixed> $callback
      * @param  array<mixed> $middleware
      */
-    public function post(string $route, callable|array $callback, array $middleware = []): void
+    public function put(string $route, callable|array $callback, array $middleware = []): bool
     {
-        $this->register('post', $route, $callback, $middleware);
+        return $this->register('put', $route, $callback, $middleware);
     }
 
     /**
@@ -177,9 +223,19 @@ final class Router
      * @param  callable|array<mixed> $callback
      * @param  array<mixed> $middleware
      */
-    public function delete(string $route, callable|array $callback, array $middleware = []): void
+    public function post(string $route, callable|array $callback, array $middleware = []): bool
     {
-        $this->register('delete', $route, $callback, $middleware);
+        return $this->register('post', $route, $callback, $middleware);
+    }
+
+    /**
+     * Register get request helper method
+     * @param  callable|array<mixed> $callback
+     * @param  array<mixed> $middleware
+     */
+    public function delete(string $route, callable|array $callback, array $middleware = []): bool
+    {
+        return $this->register('delete', $route, $callback, $middleware);
     }
 
     /**
@@ -187,12 +243,11 @@ final class Router
      */
     public function unregister(string $method, string $route): bool
     {
-        $route = $this->formatRoute($route);
+        $method = strtolower($method);
 
         if ($this->checkRoute($method, $route)) {
-            unset($this->methods[$method][$route]);
-            $result = $this->checkRoute($method, $route);
-            return is_bool($result) && !$result ? true : false;
+            unset($this->methods[$method][$this->formatRoute($route)]);
+            return true;
         }
 
         return false;
@@ -211,6 +266,7 @@ final class Router
      */
     public function checkRoute(string $method, string $route): callable|bool
     {
+        $method = strtolower($method);
         $route = $this->formatRoute($route);
 
         return isset($this->methods[$method][$route]['handler'])
@@ -224,28 +280,22 @@ final class Router
      */
     public function run(): void
     {
-        $route = $this->path["path"] ?? false;
+        $route = $this->path["path"] ?? "";
         $method = strtolower($_SERVER["REQUEST_METHOD"]);
         $callback = "";
 
         // Method is not supported
-        if ($route && !isset($this->methods[$method])) {
+        if (!isset($this->methods[$method])) {
             http_response_code(501);
             exit();
         }
 
-        foreach ($this->methods[$method] as $method_route => $method_callback) {
-            $prepend = substr($method_route, 1) !== "^" ? "^" : "";
-            $append = substr($method_route, -1) !== '$' ? '$' : "";
-            $new_method_route = str_replace("/", "\/", $method_route);
-
-            if (preg_match("/" . $prepend . $new_method_route . $append . "/", $route, $matches)) {
-                // Check URL attributes
-                if (isset($this->url_attributes[$method_route])) {
-                    array_shift($matches);
-                    $matches = array_values($matches);
-                    $this->url_attribute_data = array_map(fn ($key) => $matches[$key] ?? "", $this->url_attributes[$method_route]);
-                }
+        foreach ($this->methods[$method] as $method_callback) {
+            if (preg_match($method_callback['pattern'], $route, $matches)) {
+                $this->url_attribute_data = array_map(
+                    fn ($group) => $matches[$group] ?? "",
+                    $method_callback['attributes']
+                );
 
                 $callback = $method_callback;
                 break;
@@ -254,18 +304,20 @@ final class Router
 
         // Check if $callback is array
         if (is_array($callback)) {
+            $handler = $callback['handler'];
+
+            if (!is_callable($handler)) {
+                throw new LogicException(sprintf('Handler for "%s %s" is not callable', strtoupper($method), $route));
+            }
+
             // Execute middleware
             foreach ($callback['middleware'] as $mwClass) {
-                if (class_exists($mwClass) && $implements = class_implements($mwClass)) {
-                    if (isset($implements[MiddlewareInterface::class]) && method_exists($mwClass, 'handle')) {
-                        new $mwClass()->handle();
-                    }
-                }
+                new $mwClass()->handle();
             }
 
             // Run route handler
             http_response_code(200);
-            $callback['handler']($this);
+            $handler($this);
             exit();
         }
 
@@ -288,7 +340,7 @@ final class Router
             return "";
         }
 
-        $segments = array_values(array_filter($segments));
+        $segments = array_values(array_filter($segments, fn ($segment) => $segment !== ""));
 
         if ($segmentIdentifier < 0) {
             return $segments[count($segments) - abs($segmentIdentifier)] ?? "";
@@ -298,29 +350,56 @@ final class Router
     }
 
     /**
-     * Format route URL
+     * Append a trailing slash, unless the path is empty or a single character
      */
-    private function formatRoute(string $route): string
+    private function appendSlash(string $path): string
     {
-        $append_slash = (strlen($route) > 1 && substr($route, -1) !== "/" ? "/" : "");
-        return $this->registerURLAttributes($route . $append_slash);
+        return $path . (strlen($path) > 1 && substr($path, -1) !== "/" ? "/" : "");
     }
 
     /**
-     * Register URL attributes I.E /users/{userId}/orders/{orderId}
+     * Normalise a route, so equivalent routes I.E /users/{id} and /users/{userId}/ are stored once
      */
-    private function registerURLAttributes(string $route): string
+    private function formatRoute(string $route): string
     {
-        $match = '\{([a-zA-Z-_]+)\}';
-        if (preg_match_all('/' . $match . '/', $route, $matches)) {
-            $ref_url = preg_replace('/' . $match . '/', '(\S*?)', $route);
-            if (!empty($ref_url)) {
-                $this->url_attributes[$ref_url] = array_flip($matches[1]);
-                return $ref_url;
-            }
+        // Routes are always anchored, an unescaped trailing $ is redundant
+        $route = preg_replace('/(?<!\\\\)\$$/D', '', $route) ?? $route;
+
+        return $this->appendSlash(
+            preg_replace(self::URL_ATTRIBUTE, '([^/]+?)', $route) ?? $route
+        );
+    }
+
+    /**
+     * Compile a route to a regular expression, mapping URL attributes
+     * I.E /users/{userId}/orders/{orderId} to named groups
+     * @return array{pattern: string, attributes: array<string, string>}
+     */
+    private function compileRoute(string $route): array
+    {
+        $attributes = [];
+
+        // Attribute names can contain hyphens, which are not valid in group names
+        $route = preg_replace_callback(self::URL_ATTRIBUTE, function ($match) use (&$attributes) {
+            $group = "_attribute" . count($attributes);
+            $attributes[$group] = $match[1];
+            return "(?<$group>[^/]+?)";
+        }, $route) ?? $route;
+
+        $route = $this->formatRoute($route);
+        $end = "";
+
+        // The trailing slash applies to every alternative in routes I.E /foo|/bar
+        if (strlen($route) > 1 && str_ends_with($route, "/")) {
+            $route = substr($route, 0, -1);
+            $end = str_contains($route, "/|") ? "(?:/|(?<=/))" : "/";
         }
 
-        return $route;
+        // A control character delimiter never needs escaping within a route
+        return [
+            'pattern' => "\x01^(?:" . $route . ")" . $end . "$\x01D",
+            'attributes' => array_flip($attributes)
+        ];
     }
 
     /**

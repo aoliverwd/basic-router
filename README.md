@@ -235,7 +235,7 @@ This method unregisters a previously registered route from the routing system.
 
 #### Parameters
 
-1. **Method:** The HTTP method (e.g., GET, POST, PUT, DELETE) in lowercase.
+1. **Method:** The HTTP method (e.g., GET, POST, PUT, DELETE).
 2. **Route:** The URL pattern of the route to be unregistered.
 
 #### Return Value:
@@ -321,6 +321,8 @@ public function homeGetSegmentIdViaAttribute(Router $router): void
 
 > [!NOTE]
 > Attribute names may only contain alphabetic characters (A–Z, a–z), hyphens, and underscores (i.e., a-z, A-Z, -, \_).
+>
+> An attribute matches exactly one non-empty URL segment: `/users/{userId}` matches `/users/23`, but not `/users/23/orders`.
 
 ---
 # XSS Prevention
@@ -349,6 +351,12 @@ $router->run();
 Middleware in this routing API provides a way to intercept and process requests before they reach your route handler. This allows you to implement reusable logic such as **authentication, logging, CORS handling, rate limiting, or response modification** without duplicating code inside your route controllers.
 
 Middleware classes must implement or extend the `AOWD\Interfaces\Middleware` interface, which requires a `handle()` method. When a route is matched, any attached middleware will be executed in the order they are defined.
+
+An `InvalidArgumentException` is thrown when registering a route if a middleware class does not exist or does not implement the interface.
+
+> [!IMPORTANT]
+> Returning from `handle()` always continues to the route handler. Middleware that rejects a request, such as authentication, must call `exit()` or throw an exception.
+
 ## Usage
 
 ### 1. Creating a Middleware
